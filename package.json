@@ -1,0 +1,35 @@
+{
+  "name": "dsh-feiyu-home",
+  "version": "0.7.5",
+  "license": "GPL-3.0-only",
+  "description": "鱼缸 F.I.S.H. T.A.N.K.：固定身份、唯一 HOME、临时会话、衰减记忆与当下内核",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "displayName": "鱼缸 · F.I.S.H. T.A.N.K.",
+  "keywords": [
+    "deepseek-harness",
+    "fish-tank",
+    "memory",
+    "qq",
+    "agent"
+  ]
+}

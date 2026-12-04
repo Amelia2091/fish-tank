@@ -1,0 +1,31 @@
+{
+  "project": "QQ-agent Luo",
+  "version": "0.4.9.1",
+  "source": "qq-agent-luo-0.4.9.1/resources/app",
+  "files": [
+    {
+      "path": "src/md-to-plain.js",
+      "sha256": "adea347bde624ab980c8b137ad8e7569c75bfaa6d26e6f82e982dc18225a89f9"
+    },
+    {
+      "path": "src/sender.js",
+      "sha256": "5e5b26ae1b208cc6843cd4b80c3ed5e13d051f6b71a064e8cad06bb25c01ab33"
+    },
+    {
+      "path": "plugins/sticker/lib/stickers.js",
+      "sha256": "7aba8534b2fcf68789d6721d043c9b28be7ca8db368980abeb37892cac0171b1"
+    },
+    {
+      "path": "plugins/video-frames/frames.js",
+      "sha256": "f0b228b6db762539107545d25d48b55e55aba75f481542a95784adf08676610a"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "052b5cbc979703aa1dedef2517ebdacbb112e535bbacded107ce5ad503807964"
+    },
+    {
+      "path": "package.json",
+      "sha256": "2c56887035ab6b8a241e43e5892525dcbd7dda43e966e4ef72a5c6f25a7473e8"
+    }
+  ]
+}

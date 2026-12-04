@@ -1,0 +1,21 @@
+# Runtime data and credentials
+.feiyu/
+**/.feiyu/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.db
+qq-bridge.json
+qq-official.json
+
+# Dependencies and local artifacts
+node_modules/
+outputs/
+work/
+tmp/
+*.log
+*.zip
+.DS_Store
+Thumbs.db
