@@ -3,7 +3,7 @@ import {readFileSync,writeFileSync,renameSync,unlinkSync} from 'node:fs';
 import {basename,join} from 'node:path';
 import qrcode from './vendor/qrcode-generator/qrcode.mjs';
 import {downloadMedia} from './qq-media.js';
-import {htmlText} from './enhancement-utils.js';
+import {htmlText,readBounded} from './enhancement-utils.js';
 
 const WEB='https://www.bilibili.com',API='https://api.bilibili.com',PASS='https://passport.bilibili.com';
 const QR_ORIGINS=new Set([PASS,'https://account.bilibili.com']);
@@ -60,12 +60,9 @@ function trackURL(raw,kind){
   return u;
 }
 async function boundedJSON(response,max=size(3)){
-  const reader=response.body?.getReader();
-  if(!reader)throw new Error('B 站没有返回数据');
-  const chunks=[];let bytes=0;
-  try{for(;;){const {done,value}=await reader.read();if(done)break;if((bytes+=value.length)>max)throw new Error('B 站返回的数据过大');chunks.push(value);}}
-  finally{await reader.cancel().catch(()=>{});}
-  try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new Error('B 站没有返回有效数据');}
+  if(!response.body)throw new Error('B 站没有返回数据');
+  const data=await readBounded(response,max,'B 站返回的数据过大');
+  try{return JSON.parse(data.toString('utf8'));}catch{throw new Error('B 站没有返回有效数据');}
 }
 function cookieFrom(response,data){
   const found=new Map();

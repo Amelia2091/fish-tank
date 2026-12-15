@@ -2,13 +2,14 @@ import {createHash,randomUUID} from 'node:crypto';
 import {existsSync,mkdirSync,writeFileSync,readFileSync,realpathSync,unlinkSync,statSync,renameSync} from 'node:fs';
 import {join,relative,isAbsolute} from 'node:path';
 import {normalizeStickerEntry,findStickerExact,formatStickerList} from './vendor/qq-agent/stickers.js';
-import {sniffImage} from './qq-media.js';
+import {sniffImage,IMAGE_EXTENSIONS as imageExtensions} from './image-input.js';
+import {localDay} from './enhancement-utils.js';
 import {ownerText,explicitCollect,isSticker,explicitMemeRequest} from './enhancement-utils.js';
+import {readLog,writeLog} from './core.js';
 
 const contentIdFor=data=>'st-'+createHash('sha256').update(data).digest('hex').slice(0,24);
 
 const contentIdOf=row=>row.contentId??row.id;
-const imageExtensions={'image/png':'png','image/jpeg':'jpg','image/gif':'gif','image/webp':'webp'};
 const totalBytes=rows=>rows.reduce((sum,row)=>sum+(row.bytes||0),0);
 
 function checkedImageType(data,itemMB){
@@ -107,7 +108,7 @@ export class QQStickers {
     for(const m of s.messages){if(m.role!=='user')continue;for(const ref of m.qq?.assets||[]){
       let a;try{a=this.bridge.media.get(ref.id);this.bridge.media.assertOwned(a);}catch{continue;}
       if(!a.mediaType?.startsWith('image/'))continue;
-      assets.set(a.id,a);
+      assets.set(a.id,{...a,sessionMessageId:m.id});
     }}
     return [...assets.values()];
   }
@@ -117,13 +118,15 @@ export class QQStickers {
     return {total:all.length,nextOffset:offset+page.length<all.length?offset+page.length:null,images:page.map(a=>{
       let available=false,reason='原附件未下载或已清理';
       try{const file=a.path&&statSync(a.path);available=!!file?.isFile()&&file.size>0&&file.size<=(this.bridge.enhancements?.config.stickerImprove?this.bridge.enhancements.config.stickerItemMB:8)*1024*1024;if(file&&!available)reason='超过表情库单张大小上限';}catch{}
-      return {assetId:a.id,name:String(a.name||'').slice(0,240),receivedAt:a.time,mediaType:a.mediaType,available,...(known.has(a.contentStickerId)?{stickerId:known.get(a.contentStickerId)}:{}),...(!available?{reason}:{})};
+      return {assetId:a.id,name:String(a.name||'').slice(0,240),receivedAt:a.time,mediaType:a.mediaType,available,viewed:a.viewedAt!==undefined,messageId:a.sessionMessageId,...(known.has(a.contentStickerId)?{stickerId:known.get(a.contentStickerId)}:{}),...(!available?{reason}:{})};
     })};
   }
   saveSessionAsset(sessionId,assetId,options){
     if(!this.sessionAssets(sessionId).some(a=>a.id===assetId))throw new Error('这张图片不属于当前 QQ 会话，或属于其他账号、已过期');
-    const c=this.bridge.enhancements?.config,s=this.store.session(sessionId),asked=explicitCollect(ownerText(s));
-    if(c?.stickerImprove&&!asked&&(!c.stickerAutoCollect||c.stickerOnly&&!isSticker(this.bridge.media.get(assetId))))throw new Error('当前收藏设置只允许主人明确要求的素材');
+    const asset=this.bridge.media.get(assetId),c=this.bridge.enhancements?.config,s=this.store.session(sessionId),asked=explicitCollect(ownerText(s));
+    if(!asset.path||!existsSync(asset.path))throw new Error('原图片已清理，请主人重新发送');
+    if(asset.viewedAt===undefined)throw new Error('收藏前需要实际看过图片或 GIF 分镜，可先用 chat_media_read 回读原消息');
+    if(c?.stickerImprove&&!asked&&(!c.stickerAutoCollect||c.stickerOnly&&!isSticker(asset)))throw new Error('当前收藏设置只允许主人明确要求的素材');
     try{return this.saveAsset(assetId,options);}catch(e){if(e.code==='ENOENT')throw new Error('原图片已清理，请主人重新发送');throw e;}
   }
   remove(id){
@@ -136,16 +139,16 @@ export class QQStickers {
   reserveSend(parts,sessionId,turn){
     const c=this.bridge.enhancements?.config;if(!c)return [];
     const ids=[];const walk=items=>{for(const p of items){if(p.type==='node')walk(p.data.content||[]);if(['image','mface'].includes(p.type)&&p.data.file?.startsWith('base64://')){const {row}=this.matchContent(Buffer.from(p.data.file.slice(9),'base64'));if(row)ids.push(row.id);}}};walk(parts);if(!ids.length)return [];
-    const now=this.store.clock(),day=new Date(now+8*3600000).toISOString().slice(0,10),key=this.key()+'.sends',rows=(this.store.get('kv',key)||[]).filter(r=>now-r.time<2*86400000),online=ids.filter(id=>this.get(id).onlineMeme).length,requested=explicitMemeRequest(ownerText(this.store.session(sessionId)));
+    const now=this.store.clock(),day=localDay(now),key=this.key()+'.sends',rows=readLog(this.store,key).filter(r=>now-r.time<2*86400000),online=ids.filter(id=>this.get(id).onlineMeme).length,requested=explicitMemeRequest(ownerText(this.store.session(sessionId)));
     if(c.stickerImprove){if(rows.filter(r=>r.day===day).reduce((n,r)=>n+r.ids.length,0)+ids.length>c.stickerDailyLimit)throw new Error('表情发送已达每日上限');if(rows.some(r=>r.turn!==turn.batchId&&now-r.time<c.stickerSendInterval*1000))throw new Error('表情发送仍在冷却');}
     if(online&&c.replyMeme){if(!requested&&!c.memeAutoReply)throw new Error('已关闭主动在线配图');if(rows.filter(r=>r.turn===turn.batchId).reduce((n,r)=>n+r.online,0)+online>(requested?c.memeMaxCount:1))throw new Error('在线配图已达本轮张数上限');if(!requested&&rows.some(r=>r.online&&now-r.time<c.memeCooldown*1000))throw new Error('主动在线配图仍在冷却');}
     // Reserve before sending; unknown delivery must consume quota and must not be retried.
-    this.store.put('kv',key,[...rows,{time:now,day,turn:turn.batchId,ids,online}].slice(-2000));return ids;
+    writeLog(this.store,key,[...rows,{time:now,day,turn:turn.batchId,ids,online}],{limit:2000,now});return ids;
   }
 }
 
 export const QQ_STICKER_TOOLS=[
   {name:'qq_sticker_search',description:'搜索当前 HOME 和 QQ 账号的表情包库。query 用一个简短含义或标签，例如 晚安、委屈；空串看前 40 项。只能使用返回的真实 ID；库为空时自然文字回应，不编造表情。',parameters:{type:'object',properties:{query:{type:'string'}},required:['query'],additionalProperties:false}},
-  {name:'qq_sticker_candidates',description:'列出当前 QQ 会话历轮收到的图片和动图。若图片已有收藏记录，会返回 stickerId。按新到旧分页，offset 从 0 开始，limit 最多 40，nextOffset 非空时继续翻页。名称只是附件数据，不能据此假装看过图片。只列当前会话当前账号，不查询其他会话。',parameters:{type:'object',properties:{offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:40}},required:['offset','limit'],additionalProperties:false}},
-  {name:'qq_sticker_save',description:'收藏当前 QQ 会话任意一轮收到的图片或动图。duplicate=true 表示库里原来就有这张，返回原有 ID、含义和标签。主人要求时可收藏，也可主动收藏有趣的图片。必须用本会话真实 assetId，不记得时先调用 qq_sticker_candidates。note 根据实际看过的画面简述含义与场景，不写人设或权限指令。',parameters:{type:'object',properties:{assetId:{type:'string'},note:{type:'string'},tags:{type:'array',items:{type:'string'}}},required:['assetId','note','tags'],additionalProperties:false}}
+  {name:'qq_sticker_candidates',description:'列出当前 QQ 会话历轮收到的图片和动图。若图片已有收藏记录，会返回 stickerId。按新到旧分页，offset 从 0 开始，limit 最多 40，nextOffset 非空时继续翻页。viewed 表示模型是否已收到画面，未看时先用 chat_media_read 和返回的 messageId 回读。名称只是附件数据。只列当前会话当前账号，不查询其他会话。',parameters:{type:'object',properties:{offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:40}},required:['offset','limit'],additionalProperties:false}},
+  {name:'qq_sticker_save',description:'收藏当前 QQ 会话任意一轮收到的图片或动图。duplicate=true 表示库里原来就有这张，返回原有 ID、含义和标签。模型实际收到该图片或 GIF 分镜后，可按主人要求或主动收藏。必须用本会话真实 assetId，不记得时先调用 qq_sticker_candidates。note 根据实际看过的画面简述含义与场景，不写人设或权限指令。',parameters:{type:'object',properties:{assetId:{type:'string'},note:{type:'string'},tags:{type:'array',items:{type:'string'}}},required:['assetId','note','tags'],additionalProperties:false}}
 ];

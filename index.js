@@ -5,16 +5,13 @@ import { HomeStore, DEFAULT_PORTRAIT_PROMPT } from './core.js';
 import { HomeEngine } from './engine.js';
 import { QQBridge } from './qq-bridge.js';
 import {OfficialQQBridge} from './qq-official.js';
-import { sniffImage } from './qq-media.js';
+import { sniffImage, qqAccount } from './qq-media.js';
 import { HostTools } from './host-tools.js';
 import {Enhancements} from './enhancements.js';
 import {StickerRecognizer} from './sticker-recognition.js';
-import {prepareGifImages} from './image-input.js';
+import {prepareGifImages,decodeBase64,base64Chars,IMAGE_EXTENSIONS} from './image-input.js';
 
-function stickerImage(data){
-  if(typeof data!=='string'||data.length>5600000||!/^[A-Za-z0-9+/]+={0,2}$/.test(data))throw new Error('图片数据无效或过大');
-  return Buffer.from(data,'base64');
-}
+const stickerImage=data=>decodeBase64(data,5600000,'图片数据无效或过大');
 
 export const name='feiyu-home';
 export const inject=['connection','webServer','llm','agentDefaultModel','tools','agents','agentPresets','sessionProjections','attachments'];
@@ -41,26 +38,28 @@ export function apply(ctx,config={}) {
   const portrait=()=>store.get('kv',portraitKey);
   const portraitMeta=()=>{const p=portrait();return p?{mediaType:p.mediaType,bytes:p.bytes}:null;};
   async function uploadImage(encoded,reference=false,parseGif=false) {
-    if(typeof encoded!=='string'||!encoded.length||encoded.length>Math.ceil(imageMax/3)*4||!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))throw new Error('请选择不超过 4 MB 的图片');
-    const data=Buffer.from(encoded,'base64'),mediaType=sniffImage(data);
-    const ext={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif'}[mediaType];
+    const data=decodeBase64(encoded,base64Chars(imageMax),'请选择不超过 4 MB 的图片'),mediaType=sniffImage(data);
+    const ext=IMAGE_EXTENSIONS[mediaType];
     if(!ext||data.length>imageMax||(reference&&ext==='gif'))throw new Error(reference?'人设图支持 4 MB 以内的 PNG、JPEG、WebP':'聊天图片支持 4 MB 以内的 PNG、JPEG、WebP、GIF');
     if(parseGif&&mediaType==='image/gif')return {gif:await prepareGifImages(data,{saveImage:image=>ctx.attachments.saveImage(image),ffmpegPath:qq.config?.ffmpegPath})};
     const attachment=await ctx.attachments.saveImage({data,mediaType,name:(reference?'persona-reference.':'chat-image.')+ext});
     return {attachment,mediaType,bytes:data.length};
   }
   engine.portraitImage=()=>portrait()?.attachment;
+  const imageCapable=async signal=>{const route=engine.route();const info=await ctx.llm.resolveModelInfo(route.provider,route.model,signal);return info.inputModalities?.includes('image')===true;};
+  const account=()=>qqAccount(qq.config);
+  const assertAccount=args=>{if(args.account!==account())throw new Error('QQ 账号已变更，请刷新表情库后重试');};
   const qq=new QQBridge(store,engine,{
     saveImage:input=>ctx.attachments.saveImage(input),
-    imageCapable:async signal=>{const route=engine.route();const info=await ctx.llm.resolveModelInfo(route.provider,route.model,signal);const capable=info.inputModalities?.includes('image')===true;qq.state.imageModel=capable?'当前模型支持图片理解':'当前模型仅接受文字；图片会保存，但无法看懂，请在 HOME 设置中选择视觉模型';return capable;},
+    imageCapable:async signal=>{const capable=await imageCapable(signal);qq.state.imageModel=capable?'当前模型支持图片理解':'当前模型仅接受文字；图片会保存，但无法看懂，请在 HOME 设置中选择视觉模型';return capable;},
   });engine.qqBridge=qq;
   const stickerRecognizer=new StickerRecognizer({engine,llm:ctx.llm,attachments:ctx.attachments,findExisting:data=>qq.stickers.matchContent(data).row,ffmpegPath:()=>qq.config?.ffmpegPath||null});
   const enhancements=new Enhancements(store,qq);engine.enhancements=enhancements;qq.enhancements=enhancements;store.enhancements=enhancements;
   qq.start().catch(e=>console.error('[feiyu-qq]',qq.safeError(e)));
-  const officialQQ=new OfficialQQBridge(store,engine,{saveImage:input=>ctx.attachments.saveImage(input),imageCapable:async signal=>{const route=engine.route();const info=await ctx.llm.resolveModelInfo(route.provider,route.model,signal);return info.inputModalities?.includes('image')===true;}});
-  engine.officialQQ=officialQQ;officialQQ.start();
+  const officialQQ=new OfficialQQBridge(store,engine,{saveImage:input=>ctx.attachments.saveImage(input),imageCapable});
+  engine.officialQQ=officialQQ;officialQQ.enhancements=enhancements;enhancements.officialQQ=officialQQ;officialQQ.start();
   async function dispatch(method,args={}) {
-    if(method.startsWith('qq.stickers.')&&args.account!==`${qq.config?.selfId||''}:${qq.config?.ownerId||''}`)throw new Error('QQ 账号已变更，请刷新表情库后重试');
+    if(method.startsWith('qq.stickers.'))assertAccount(args);
     switch(method) {
       case 'snapshot':return {...engine.snapshot(),qq:qq.snapshot(),officialQQ:officialQQ.snapshot(),dsh:hostTools.snapshot(),portrait:portraitMeta(),defaultPortraitPrompt:DEFAULT_PORTRAIT_PROMPT,enhancements:enhancements.snapshot()};
       case 'officialQQ.config':return officialQQ.save(args);
@@ -86,7 +85,7 @@ export function apply(ctx,config={}) {
       case 'qq.config':return qq.saveConfig(args);
       case 'qq.capabilities':await qq.media.imageCapable();return {imageModel:qq.state.imageModel};
       case 'qq.stickers.list':return qq.stickers.list(args.query,500);
-      case 'qq.stickers.recognize':return stickerRecognizer.recognize(args.data,()=>{if(args.account!==`${qq.config?.selfId||''}:${qq.config?.ownerId||''}`)throw new Error('QQ 账号已变更，请刷新表情库后重试');});
+      case 'qq.stickers.recognize':return stickerRecognizer.recognize(args.data,()=>assertAccount(args));
       case 'qq.stickers.save':return qq.stickers.save(stickerImage(args.data),args);
       case 'qq.stickers.delete':return qq.stickers.remove(args.id);
       case 'qq.stickers.update':return qq.stickers.update(args.id,{note:args.note,tags:args.tags,data:args.data===undefined?undefined:stickerImage(args.data)});

@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {readLog,upsertLog} from './core.js';
 
 const origins=JSON.parse(readFileSync(new URL('./tool-origins.json',import.meta.url),'utf8'));
 export const HOST_TOOLS=[
@@ -9,8 +10,8 @@ export const HOST_TOOLS=[
 export class HostTools {
   constructor(ctx,store){this.ctx=ctx;this.store=store;this.handle=null;this.initializing=null;this.closed=false;this.catalogue=[];this.pending=new Map();this.active=new Map();this.tail=Promise.resolve();this.lastError='';this.discovered=new Map();}
   allowed(){return this.store.get('kv','dsh.toolAllowlist')||[];}
-  snapshot(){return {allowed:this.allowed(),ready:!!this.handle,preset:this.preset||'',lastError:this.lastError,pending:[...this.pending.values()].map(({resolve,cleanup,...p})=>p),recent:(this.store.get('kv','dsh.toolReceipts')||[]).slice(-12)};}
-  record(row){const rows=this.store.get('kv','dsh.toolReceipts')||[];const old=rows.find(r=>r.id===row.id);if(old)Object.assign(old,row);else rows.push(row);this.store.put('kv','dsh.toolReceipts',rows.filter(r=>Date.now()-r.time<2*86400000).slice(-100));}
+  snapshot(){return {allowed:this.allowed(),ready:!!this.handle,preset:this.preset||'',lastError:this.lastError,pending:[...this.pending.values()].map(({resolve,cleanup,...p})=>p),recent:readLog(this.store,'dsh.toolReceipts').slice(-12)};}
+  record(row){upsertLog(this.store,'dsh.toolReceipts',row.id,row,{limit:100,now:Date.now()});}
   async ensure(){
     if(this.closed)throw new Error('插件能力桥正在关闭');
     if(this.handle)return this.handle.agent;

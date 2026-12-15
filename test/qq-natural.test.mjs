@@ -7,10 +7,13 @@ import {spawnSync} from 'node:child_process';
 import {HomeStore} from '../core.js';
 import {HomeEngine} from '../engine.js';
 import {QQBridge,validateQQConfig,QQ_BRIDGE_PROMPT} from '../qq-bridge.js';
+import {Enhancements} from '../enhancements.js';
 import {fallbackBubbles} from '../qq-reply.js';
 import {extractFrames} from '../vendor/qq-agent/frames.js';
 
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX9sAAAAASUVORK5CYII=','base64');
+const gifPage=()=>({data:Buffer.from([255,216,1,255,217])});
+const gifRenderer=async()=>({frames:[{seconds:0,duration:0.1}],pages:[gifPage()]});
 const text=value=>({type:'text',data:{text:value}});
 const config={enabled:true,selfId:'111111',ownerId:'222222',httpUrl:'http://localhost:3002',wsUrl:'ws://localhost:3003',httpToken:'secret',wsToken:'secret',debounceSeconds:0,mediaMaxMB:32,bubbleMinSeconds:0,bubbleMaxSeconds:0};
 const reply=bubbles=>({blocks:[{type:'tool-call',id:'reply-call',name:'qq_reply',arguments:JSON.stringify({operationId:'answer',bubblesJson:JSON.stringify(bubbles)})}]});
@@ -55,12 +58,13 @@ test('当前会话收藏拒绝其他会话、其他账号、助手伪造来源�
 });
 
 test('会话图片分页覆盖全部历史，保存 GIF 原文件且支持独立表情库持久化',async t=>{
-  const gif=Buffer.from('GIF89a-fixture');const f=fixture(t,{media:gif,mediaType:'image/gif',config:{dynamicFrames:false}});
+  const gif=Buffer.from('GIF89a-fixture');const f=fixture(t,{media:gif,mediaType:'image/gif',gifRenderer});
   await f.run([{type:'image',data:{url:'https://fixture.test/rabbit.gif'}}]);
   const s=f.store.list('sessions')[0],asset=s.messages[0].qq.assets[0],metadata=f.bridge.media.get(asset.id);
   let saved=f.store.session(s.id);
   for(let i=0;i<42;i++){const a={...metadata,id:'historical-'+i};f.store.put('kv','qq.asset.'+a.id,a);saved.messages[0].qq.assets.push(a);}
   f.store.put('sessions',s.id,saved);
+  assert.equal(metadata.viewedAt>0,true);
   const first=f.bridge.stickers.candidates(s.id,{offset:0,limit:40}),second=f.bridge.stickers.candidates(s.id,{offset:first.nextOffset,limit:40});
   assert.equal(first.total,43);assert.equal(first.images.length,40);assert.equal(second.images.length,3);assert.equal(second.nextOffset,null);
   assert.equal(new Set([...first.images,...second.images].map(x=>x.assetId)).size,43);
@@ -242,6 +246,86 @@ test('纯 GIF 文件自动把全帧拼图交给模型；解析失败时保留原
   assert.match(failed.vision,/未能完整解析/);
   assert.deepEqual(readFileSync(failed.path),gif);
 });
+test('OneBot 的 MP4 文件和 B 站分享卡均在模型首轮前拼好 99 格 11 张分镜',async t=>{
+  if(spawnSync('ffmpeg',['-version']).status!==0)return t.skip('缺少 ffmpeg');
+  const f=fixture(t);
+  const file=join(f.root,'input.mp4');
+  const sample=spawnSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=s=96x64:d=1','-c:v','mpeg4','-y',file],{timeout:9000});
+  assert.equal(sample.status,0,sample.stderr?.toString());
+  f.bridge.media.download=async()=>({data:readFileSync(file),mediaType:'application/octet-stream'});
+  const ext=new Enhancements(f.store,f.bridge);t.after(()=>ext.close());
+  f.engine.enhancements=f.bridge.enhancements=ext;
+  ext.save({videoStoryboardTotalCells:99,videoStoryboardCells:9});
+  let renderCalls=0;
+  ext.videoAnalysis.storyboard=async({filePath,count,cellsPerImage,duration})=>{
+    renderCalls++;
+    assert.ok(readFileSync(filePath).equals(readFileSync(file)));
+    assert.equal(count,99);assert.equal(cellsPerImage,9);
+    const frames=Array.from({length:count},(_,i)=>({cell:i+1,seconds:i*duration/count}));
+    const pages=Array.from({length:11},(_,i)=>({...gifPage(),firstCell:i*9+1,lastCell:(i+1)*9}));
+    return {frames,pages};
+  };
+  const share='https://b23.tv/share1';
+  ext.bili.openVideo=async args=>{
+    assert.equal(args.video,share);
+    return {metadata:{title:'站内视频',duration:1,subtitles:{text:'测试字幕'}},async *video(){yield {path:file};}};
+  };
+  const checkRequest=(index,details)=>{
+    const content=f.requests[index].messages.filter(message=>message.role==='user').at(-1).content;
+    assert.equal(content.filter(part=>part.type==='image').length,11);
+    assert.match(content.filter(part=>part.type==='text').map(part=>part.text).join('\n'),details);
+  };
+  assert.ok(f.bridge.receive({...f.event(900),post_type:'notice',notice_type:'offline_file',file:{id:'movie',name:'片段.mp4',url:'https://fixture.test/movie'}}));
+  await f.bridge.running;
+  assert.equal(renderCalls,1);
+  assert.equal(f.store.list('sessions')[0].messages[0].qq.assets[0].type,'video');
+  checkRequest(0,/"source":"qq".*"lastCell":99/);
+
+  const card={type:'json',data:{data:JSON.stringify({meta:{detail_1:{qqdocurl:share}}})}};
+  await f.run([card]);
+  assert.equal(renderCalls,2);
+  checkRequest(1,/测试字幕/);
+  await f.run([text('收到')]);
+  assert.equal(renderCalls,2);
+});
+
+test('QQ GIF 只有模型收到分镜后才可收藏，纯文字降级和未解析的原图均不可收藏',async t=>{
+  for(const mode of ['viewed','text-fallback','raw-gif']){
+    let f,assetId;
+    const seenError='收藏前需要实际看过';
+    f=fixture(t,{
+      media:Buffer.from('GIF89a-fixture'),
+      mediaType:'image/gif',
+      gifRenderer,
+      config:{dynamicFrames:mode!=='raw-gif'},
+      generate:(request,n)=>{
+        if(n===1){
+          assetId=f.store.list('sessions')[0].messages[0].qq.assets[0].id;
+          assert.equal(f.bridge.media.get(assetId).viewedAt,undefined);
+          assert.equal(f.bridge.stickers.entries().length,0);
+          assert.equal(request.messages.at(-1).content.filter(item=>item.type==='image').length,1);
+          assert.equal(f.saved[0].name.startsWith('gif-storyboard'),mode!=='raw-gif');
+        }
+        if(mode==='text-fallback'&&request.messages.some(message=>message.content.some(part=>part.type==='image')))throw new Error('image unsupported');
+        const toolResult=request.messages.at(-1);
+        if(toolResult.role!=='tool'){
+          return tool('qq_sticker_save',{assetId,note:'挥手，用于打招呼',tags:['挥手']});
+        }
+        const result=JSON.parse(toolResult.content[0].text);
+        if(mode==='viewed')assert.equal(result.duplicate,false);
+        else assert.match(result.error,new RegExp(seenError));
+        return reply([[text('收到')]]);
+      }
+    });
+    const ext=new Enhancements(f.store,f.bridge);t.after(()=>ext.close());
+    f.engine.enhancements=f.bridge.enhancements=ext;
+    await f.run([text('收藏这个表情'),{type:'mface',data:{url:'https://fixture.test/gif'}}]);
+    assert.ok(f.sends().length);
+    assert.equal(f.bridge.stickers.entries().length,mode==='viewed'?1:0);
+    assert.equal(f.bridge.media.get(assetId).viewedAt!==undefined,mode==='viewed');
+  }
+});
+
 test('真实 GIF 抽帧有多张不同画面，预先取消不会启动处理',async t=>{
   const available=spawnSync('ffmpeg',['-version'],{windowsHide:true,timeout:5000});if(available.status!==0){t.skip('此环境未安装 ffmpeg');return;}
   const f=fixture(t),file=join(f.root,'moving.gif');const generated=spawnSync('ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc=size=64x64:rate=8','-t','1','-y',file],{windowsHide:true,timeout:15000});assert.equal(generated.status,0,String(generated.stderr));

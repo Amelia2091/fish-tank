@@ -94,6 +94,7 @@ export class VideoAnalysis {
         }
         check();
         out._images=images;
+        out._pageBytes=pages.map(page=>page.data.length);
         out.duration=duration;out.frames=r.frames.map(f=>f.seconds);
         const layout=multiple
           ?{pages:pages.map(({firstCell,lastCell,width,height},index)=>({image:index+1,firstCell,lastCell,width,height}))}

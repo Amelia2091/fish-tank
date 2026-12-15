@@ -1,10 +1,8 @@
-import {execFile} from 'node:child_process';
 import {writeFile,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
-import {promisify} from 'node:util';
 import {findFfmpeg} from './vendor/qq-agent/frames.js';
+import {execMedia} from './enhancement-media.js';
 
-const exec=promisify(execFile);
 const input=['-protocol_whitelist','file,pipe','-format_whitelist','mov,matroska,webm,avi,mpeg,mpegts,flv'];
 const digits=['111101101101111','010110010010111','111001111100111','111001111001111','101101111001001','111100111001111','111100111101111','111001001001001','111101111101111','111101111001111'];
 const round=n=>Math.round(n*1000)/1000;
@@ -47,10 +45,7 @@ function label(canvas,w,x,y,text,scale){
     x+=4*scale;
   }
 }
-async function ffmpeg(cmd,args,signal,timeout=14000,maxBuffer=4*1024*1024){
-  signal?.throwIfAborted();
-  return exec(cmd,['-nostdin','-hide_banner',...args],{signal,timeout,maxBuffer,encoding:'buffer',windowsHide:true});
-}
+const ffmpeg=(cmd,args,signal,timeout=14000,maxBuffer=4*1024*1024)=>execMedia(cmd,['-nostdin','-hide_banner',...args],{signal,timeout,maxBuffer});
 async function sceneCuts(cmd,file,duration,signal){
   // For long videos probe more sparsely and keep full timeline coverage.
   const fps=Math.min(8,Math.max(0.05,1800/duration));
@@ -100,7 +95,7 @@ function flattenGifFrame(rgba){
   return rgb;
 }
 
-export async function renderGifStoryboard({filePath,tmpDir,ffmpegPath,signal}){
+export async function renderGifStoryboard({filePath,tmpDir,ffmpegPath,signal,cellsPerImage=GIF_CELLS_PER_IMAGE}){
   const cmd=ffmpegPath||await findFfmpeg();
   if(!cmd)throw new Error('缺少 FFmpeg，无法解析 GIF');
   const maxFrames=512,side=160,frameBytes=side*side*4;
@@ -121,9 +116,9 @@ export async function renderGifStoryboard({filePath,tmpDir,ffmpegPath,signal}){
   }));
   const pages=[];
   const toMilliseconds=seconds=>String(Math.round(seconds*1000));
-  for(let index=0;index<frames.length;index+=GIF_CELLS_PER_IMAGE){
+  for(let index=0;index<frames.length;index+=cellsPerImage){
     signal?.throwIfAborted();
-    const cells=frames.slice(index,index+GIF_CELLS_PER_IMAGE).map(frame=>({
+    const cells=frames.slice(index,index+cellsPerImage).map(frame=>({
       ...frame,pixels:flattenGifFrame(stdout.subarray((frame.cell-1)*frameBytes,frame.cell*frameBytes))
     }));
     pages.push(await encodePage(cmd,tmpDir,cells,side,side,false,signal,toMilliseconds));

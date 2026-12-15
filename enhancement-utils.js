@@ -37,7 +37,13 @@ export function assertSpeech(text,enabled=true) {
   if(/^\s*<(?:think|analysis|tool_call)(?:\s[^>]*|)>/i.test(text)||/^\s*(?:【(?:内心独白|内部推理|思考过程)】|(?:analysis|assistant to=)\s*:)/i.test(text)||c.speechFilter!=='markers'&&/^\s*(?:我(?:应该|需要|应当)先(?:分析|调用工具|思考)|接下来我将(?:分析用户意图|组织回复))/.test(text))throw new Error('外发检查：这是内部分析，尚未发送。请改为直接对主人说的内容。');
 }
 export const splitWords=value=>String(value||'').split(/[,，]/).map(x=>x.trim()).filter(Boolean);
-export const ownerText=session=>{const m=session?.messages?.findLast(x=>x.role==='user');return m?.qq?m.qq.originals.flatMap(o=>o.segments.filter(s=>s.type==='text').map(s=>s.data.text)).join('\n'):m?.text||'';};
+// The owner's own words: QQ text segments only. Generated attachment notes and forwarded content are excluded.
+export const qqOriginalText=m=>(m?.qq?.originals||[]).flatMap(o=>(o.segments||[]).filter(s=>s.type==='text').map(s=>String(s.data?.text||''))).join('\n');
+export const messageOwnerText=m=>m?.qq?qqOriginalText(m):m?.text||'';
+export const evidenceMessage=m=>m?.qq?{...m,text:qqOriginalText(m)}:m;
+export const ownerText=session=>messageOwnerText(session?.messages?.findLast(x=>x.role==='user'));
+// A model-supplied quote counts as evidence only when it appears verbatim in a real user message.
+export const quotedBy=(message,quote)=>!!message&&message.role==='user'&&message.source==='user'&&typeof quote==='string'&&!!quote.trim()&&String(message.text??'').includes(quote);
 export const isSticker=asset=>asset?.type==='mface'||asset?.type==='sticker'||asset?.mediaType==='image/gif'||/^\[(?!图片\]|image\])[^\]]+\]$/i.test(String(asset?.name||asset?.data?.summary||''));
 export function stickerMayView(asset,text,c={}){return !c.stickerRestraint||!c.stickerBlockView||!isSticker(asset)||c.stickerAllowAsked&&(/看[看下]?图|看看|说说|图里|这[张个].*(谁|什么|啥)|表情.*(含义|意思)|收藏|收下|存下/.test(text)||splitWords(c.stickerAskKeywords).some(w=>text.includes(w)));}
 export const explicitMemeRequest=text=>/(?:表情|梗图|配图|图片).*(?:来|要|发|给|张)|(?:来|要|发|给|找).*(?:表情|梗图|配图|图片)|再来一张|随机.*图/.test(text);
@@ -64,7 +70,20 @@ export function pacingDelay(parts,c,random=Math.random){
   const per=c.pacingMode==='range'?(c.pacingMinCharMs+random()*(c.pacingMaxCharMs-c.pacingMinCharMs)):1000/c.typingCps;
   return Math.min(c.typingMaxSeconds*1000,Math.max(c.pacingMinMs??0,(c.pacingBaseMs??0)+Array.from(text).length*per));
 }
-export function inQuietHours(range,now){if(!range)return false;const [start,end]=range.split('-').map(s=>{const [h,m]=s.split(':').map(Number);return h*60+m;}),d=new Date(now+8*3600000),minute=d.getUTCHours()*60+d.getUTCMinutes();return start===end?true:start<end?minute>=start&&minute<end:minute>=start||minute<end;}
+// Quotas, daily limits and quiet hours use the owner's UTC+8 day.
+export const LOCAL_OFFSET_MS=8*3600000;
+export const localDay=now=>new Date(now+LOCAL_OFFSET_MS).toISOString().slice(0,10);
+export function stripCodeFence(text){const value=String(text??'').trim(),fenced=value.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);return fenced?fenced[1]:value;}
+// Read a fetch Response body, aborting once it exceeds maxBytes. Returns a Buffer;
+// with onChunk, streams each chunk to it instead and returns the byte count.
+export async function readBounded(response,maxBytes,tooLarge='响应数据过大',{onChunk}={}){
+  const reader=response.body?.getReader();if(!reader)throw new Error('响应没有数据');
+  const chunks=[];let size=0;
+  try{for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>maxBytes)throw new Error(tooLarge);if(onChunk)await onChunk(value);else chunks.push(value);}}
+  finally{await reader.cancel().catch(()=>{});}
+  return onChunk?size:Buffer.concat(chunks);
+}
+export function inQuietHours(range,now){if(!range)return false;const [start,end]=range.split('-').map(s=>{const [h,m]=s.split(':').map(Number);return h*60+m;}),d=new Date(now+LOCAL_OFFSET_MS),minute=d.getUTCHours()*60+d.getUTCMinutes();return start===end?true:start<end?minute>=start&&minute<end:minute>=start||minute<end;}
 export function htmlText(raw) {
   return String(raw).replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi,' ').replace(/<!--[\s\S]*?-->/g,' ').replace(/<(?:br|\/p|\/div|\/li|\/h[1-6])\b[^>]*>/gi,'\n').replace(/<[^>]*>/g,' ').replace(/&(?:nbsp|amp|lt|gt|quot|apos);/g,m=>({'&nbsp;':' ','&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&apos;':"'"})[m]).replace(/&#(x[0-9a-f]+|\d+);/gi,(_,v)=>{const n=v[0].toLowerCase()==='x'?parseInt(v.slice(1),16):Number(v);return n>0&&n<=0x10ffff?String.fromCodePoint(n):'';}).replace(/[ \t]+/g,' ').replace(/\n\s*\n/g,'\n').trim();
 }

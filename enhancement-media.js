@@ -1,19 +1,24 @@
-import {spawn} from 'node:child_process';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {mkdtempSync,readFileSync,statSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {findFfmpeg} from './vendor/qq-agent/frames.js';
+import {readBounded} from './enhancement-utils.js';
 export function convertibleImage(data){return data.subarray(0,2).toString()==='BM'||['49492a00','4d4d002a'].includes(data.subarray(0,4).toString('hex'))||data.subarray(4,8).toString()==='ftyp'&&/avif|avis|heic|heix|mif1/.test(data.subarray(8,32).toString());}
-export async function runMedia(command,args,signal,timeout=60000) {
+const exec=promisify(execFile);
+// The plugin's one ffmpeg/ffprobe runner (vendor/qq-agent keeps its own). Resolves {stdout,stderr} as Buffers.
+// Exit failures and timeouts become readable errors that keep a `code`; aborts, ENOENT and buffer overflow pass through.
+export async function execMedia(command,args,{signal,timeout=60000,maxBuffer=4*1024*1024}={}){
   signal?.throwIfAborted();
-  return new Promise((resolve,reject)=>{
-    let error='',done=false;
-    const child=spawn(command,args,{windowsHide:true,stdio:['ignore','ignore','pipe'],signal});
-    const timer=setTimeout(()=>{child.kill();finish(new Error('媒体处理超时'));},timeout);
-    function finish(e){if(done)return;done=true;clearTimeout(timer);e?reject(e):resolve();}
-    child.stderr.on('data',d=>{error=(error+d.toString()).slice(-2000);});
-    child.on('error',e=>finish(e));child.on('close',code=>finish(code===0?null:new Error('媒体处理失败（'+code+'）：'+error.slice(-400))));
-  });
+  try{return await exec(command,args,{signal,timeout,maxBuffer,encoding:'buffer',windowsHide:true});}
+  catch(e){
+    if(signal?.aborted||typeof e.code==='string')throw e;
+    const stderr=Buffer.isBuffer(e.stderr)?e.stderr.toString():String(e.stderr||'');
+    const error=new Error(e.killed&&e.code==null?'媒体处理超时':'媒体处理失败（'+(e.code??e.signal)+'）：'+stderr.slice(-400));
+    error.code=e.code??e.signal??'ETIMEDOUT';throw error;
+  }
 }
+export async function runMedia(command,args,signal,timeout=60000){await execMedia(command,args,{signal,timeout});}
 export async function convertImage(filePath,directory,ffmpegPath,signal,config={}) {
   const dir=mkdtempSync(join(directory,'convert-'));
   try {const command=ffmpegPath||await findFfmpeg();if(!command)throw new Error('缺少 ffmpeg，无法转换图片');const out=join(dir,'image.png'),edge=config.imageMaxEdge??1536;await runMedia(command,['-nostdin','-v','error','-protocol_whitelist','file,pipe','-i',filePath,'-frames:v','1','-vf',`scale=${edge}:${edge}:force_original_aspect_ratio=decrease`,'-y',out],signal,(config.imageConvertTimeout??20)*1000);if(statSync(out).size>8*1024*1024)throw new Error('转换图片超过 8 MB');return readFileSync(out);}finally{rmSync(dir,{recursive:true,force:true});}
@@ -30,8 +35,7 @@ export async function transcribeAudio(bytes,config,signal,fetchImpl=fetch){
   }
   const response=await fetchImpl(url,{method:'POST',redirect:'error',headers,body,signal});
   if(!response.ok)throw new Error('视频转写接口 HTTP '+response.status);
-  const reader=response.body.getReader();let size=0,chunks=[];try{for(;;){const {value,done}=await reader.read();if(done)break;size+=value.length;if(size>256000)throw new Error('转写结果过大');chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
-  const data=JSON.parse(Buffer.concat(chunks).toString('utf8')),text=style==='mimo'?data.choices?.[0]?.message?.content:data.text;
+  const data=JSON.parse((await readBounded(response,256000,'转写结果过大')).toString('utf8')),text=style==='mimo'?data.choices?.[0]?.message?.content:data.text;
   if(typeof text!=='string'||!text.trim()||data.error)throw new Error('未得到有效转写文本');return text.slice(0,16000);
 }
 export async function hearVideo(asset,bridge,config,signal,fetchImpl=fetch) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync,writeFileSync,existsSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,writeFileSync,existsSync,readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve,dirname} from 'node:path';
 import {HomeStore} from '../core.js';
@@ -8,6 +8,8 @@ import {HomeEngine} from '../engine.js';
 import {OfficialQQBridge,officialMessage,validateOfficialConfig,splitOfficialReply,officialImageUrl} from '../qq-official.js';
 import {OfficialTransport} from '../qq-official-transport.js';
 import {spawnSync} from 'node:child_process';
+import {QQBridge} from '../qq-bridge.js';
+import {Enhancements} from '../enhancements.js';
 
 const config={appId:'8000000002',appSecret:'test'.repeat(4),ownerOpenid:'OWNER_OPENID_123456',enabled:true,sandbox:false,debounceSeconds:0};
 const event=(id='m1',text='乌龙茶',openid=config.ownerOpenid)=>({op:0,t:'C2C_MESSAGE_CREATE',s:2,d:{id,author:{user_openid:openid},content:text,timestamp:new Date().toISOString()}});
@@ -213,4 +215,60 @@ test('官方入口用真实 FFmpeg 将 17 帧 GIF 自动拼成两张图',async t
   const file=join(f.root,'official-moving.gif');const generated=spawnSync('ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc=size=64x64:rate=100','-vf','setpts=N*8+mod(N\\,2)*3','-frames:v','17','-fps_mode','passthrough','-loop','0','-final_delay','29','-y',file],{windowsHide:true,timeout:15000});assert.equal(generated.status,0,String(generated.stderr));bytes=readFileSync(file);
   f.bridge.saveImage=async frame=>{saved.push(frame);return {id:'frame-'+saved.length};};const p=event('real-gif','');p.d.attachments=[{url:'https://multimedia.nt.qq.com.cn/download',content_type:'application/octet-stream',filename:'demo.gif'}];f.bridge.receive(p);await f.bridge.running;
   assert.equal(req.messages.at(-1).content.filter(x=>x.type==='image').length,2);assert.equal(saved.length,2);assert.ok(saved.every(x=>x.mediaType==='image/jpeg'&&x.data[0]===255&&x.data[1]===216));assert.ok(new Set(saved.map(x=>x.data.toString('base64'))).size>1);assert.equal(f.bridge.ledger()[0].media[0].frames,17);assert.match(req.messages.at(-1).content.at(-1).text,/110、50.*290/);
+});
+
+// Official videos: an unconfigured OneBot bridge supplies Enhancements' media helpers; storyboards are stubbed, ffprobe is real.
+async function videoFixture(t,{fetch}={}){
+  if(spawnSync('ffmpeg',['-version']).status!==0)return null;
+  const requests=[],fetched=[];let file;
+  const f=fixture(t,{generate:async r=>{requests.push(r);return {blocks:[{type:'text',text:'看完了'}]};},fetchImpl:async url=>{fetched.push(String(url));return fetch?.(String(url))??new Response(readFileSync(file));}});
+  file=join(f.root,'clip.mp4');
+  const sample=spawnSync('ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=s=96x64:d=1','-c:v','mpeg4','-y',file],{timeout:9000});assert.equal(sample.status,0,sample.stderr?.toString());
+  const onebot=new QQBridge(f.store,f.engine,{saveImage:async()=>({id:'saved-image'}),imageCapable:async()=>true});
+  const ext=new Enhancements(f.store,onebot);t.after(()=>ext.close());
+  f.engine.enhancements=ext;f.bridge.enhancements=ext;ext.officialQQ=f.bridge;
+  const boards=[];
+  ext.videoAnalysis.storyboard=async({filePath,count,duration})=>{boards.push(filePath);return {frames:Array.from({length:count},(_,i)=>({cell:i+1,seconds:i*duration/count})),pages:[{data:Buffer.from([255,216,255,217]),width:4,height:4,firstCell:1,lastCell:count}]};};
+  return {...f,file,ext,requests,fetched,boards};
+}
+const videoEvent=(id,text,names)=>{const e=event(id,text);e.d.attachments=names.map(name=>({url:'https://multimedia.nt.qq.com.cn/download?fileid='+name,content_type:'video/mp4',filename:name}));return e;};
+const officialSession=store=>store.list('sessions').find(x=>x.channel.startsWith('qq:official:'));
+
+test('官方 QQ 的视频附件和 B 站链接在模型首轮前解析分镜，视频归属当前官方频道',async t=>{
+  const f=await videoFixture(t);if(!f)return t.skip('缺少 ffmpeg');
+  const share='https://b23.tv/abc123';
+  f.ext.bili.openVideo=async args=>{assert.equal(args.video,share);return {metadata:{title:'站内视频',duration:1,subtitles:{text:'测试字幕'}},async *video(){yield {path:f.file};}};};
+  assert.equal(f.bridge.receive(videoEvent('v1','看看 '+share,['clip.mp4'])),true);await f.bridge.running;
+  assert.deepEqual(f.fetched,['https://multimedia.nt.qq.com.cn/download?fileid=clip.mp4']);
+  assert.equal(f.boards.length,2);
+  const s=officialSession(f.store),asset=s.messages[0].qq.assets[0];
+  assert.equal(asset.account,s.channel);assert.ok(asset.path.startsWith(join(f.root,'.feiyu','qq-official-media')));assert.ok(readFileSync(asset.path).equals(readFileSync(f.file)));
+  const content=f.requests[0].messages.filter(m=>m.role==='user').at(-1).content;
+  assert.equal(content.filter(p=>p.type==='image').length,2);
+  const notes=content.filter(p=>p.type==='text').map(p=>p.text).join('\n');
+  assert.match(notes,/"source":"qq-official"/);assert.match(notes,/测试字幕/);
+  assert.match(f.requests[0].messages[0].content[0].text,/视频分镜与字幕/);
+  assert.equal(f.sent.length,1);assert.equal(f.bridge.ledger().at(-1).status,'sent');
+  // Changing the owner closes the old channel's videos; unreferenced files are pruned after two days.
+  f.bridge.config={...f.bridge.config,ownerOpenid:'OTHER_OPENID_123456'};
+  assert.equal(f.bridge.ownsAsset(asset),false);
+  await assert.rejects(f.ext.videoAnalysis.run('analyze',{source:'qq-official',assetId:asset.id},s),/没有可用的 官方 QQ 视频附件/);
+  f.bridge.prune();assert.ok(existsSync(asset.path));
+  f.store.deleteSession(s.id);f.store.put('kv','qq.official.asset.'+asset.id,{...asset,time:Date.now()-3*86400000});f.bridge.prune();
+  assert.equal(existsSync(asset.path),false);assert.equal(f.store.get('kv','qq.official.asset.'+asset.id),undefined);
+});
+
+test('官方 QQ 视频超出大小或每批数量时不保留，关闭视频解析后不下载',async t=>{
+  const f=await videoFixture(t,{fetch:url=>url.endsWith('big.mp4')?new Response(Buffer.alloc(9*1024*1024)):undefined});if(!f)return t.skip('缺少 ffmpeg');
+  f.ext.save({videoSourceMB:8});
+  assert.equal(f.bridge.receive(videoEvent('v2','',['big.mp4','a.mp4','b.mp4','c.mp4'])),true);await f.bridge.running;
+  assert.deepEqual(f.fetched.map(u=>u.split('=').at(-1)),['big.mp4','a.mp4']);
+  assert.equal(f.boards.length,1);
+  const text=officialSession(f.store).messages[0].text;
+  assert.match(text,/视频未取得：视频超过 8 MB/);assert.equal(text.match(/每批最多解析 2 个视频/g).length,2);
+  assert.equal(readdirSync(join(f.root,'.feiyu','qq-official-media')).length,1);
+  assert.deepEqual(f.bridge.ledger().at(-1).media.map(m=>m.status),['unavailable','provided','unsupported','unsupported']);
+  f.ext.save({videoAnalysis:false});
+  assert.equal(f.bridge.receive(videoEvent('v3','这个呢',['d.mp4'])),true);await f.bridge.running;
+  assert.equal(f.fetched.length,2);assert.match(officialSession(f.store).messages.at(-2).text,/视频解析未开启/);
 });
