@@ -8,6 +8,10 @@ import {OfficialQQBridge} from './qq-official.js';
 import { sniffImage, qqAccount } from './qq-media.js';
 import { HostTools } from './host-tools.js';
 import {Enhancements} from './enhancements.js';
+import {Connectors,DesktopConnector,QQConnector,OfficialQQConnector} from './connectors.js';
+import {SpeakerConnector} from './speaker.js';
+import {Proactive} from './proactive.js';
+import {messageOwnerText} from './enhancement-utils.js';
 import {StickerRecognizer} from './sticker-recognition.js';
 import {prepareGifImages,decodeBase64,base64Chars,IMAGE_EXTENSIONS} from './image-input.js';
 
@@ -58,10 +62,28 @@ export function apply(ctx,config={}) {
   qq.start().catch(e=>console.error('[feiyu-qq]',qq.safeError(e)));
   const officialQQ=new OfficialQQBridge(store,engine,{saveImage:input=>ctx.attachments.saveImage(input),imageCapable});
   engine.officialQQ=officialQQ;officialQQ.enhancements=enhancements;enhancements.officialQQ=officialQQ;officialQQ.start();
+  // 大脑只有一个当下会话；每个连接器是一对耳朵和手脚。接入新通道时在这里登记。
+  const speaker=engine.speaker=new SpeakerConnector(store,engine);
+  const connectors=engine.connectors=new Connectors(store,engine);
+  for(const connector of [new DesktopConnector(),new QQConnector(qq),new OfficialQQConnector(officialQQ),speaker])connectors.register(connector);
+  const proactive=engine.proactive=new Proactive(store,engine,connectors);
+  const nowView=()=>{
+    const s=store.current();if(!s)return null;
+    const messages=s.messages.slice(-60).map(m=>{
+      const words=m.role==='user'?messageOwnerText(m):m.text,attachments=m.role==='user'?(m.qq?.assets?.length||(m.images?.length?1:0)):0;
+      return {id:m.id,role:m.role,time:m.time,channel:m.channel||s.channel,text:words||(attachments?'':m.text),attachments,spoken:m.spoken,routed:m.routed,proactive:m.proactive,
+        failed:m.delivery?.error||(m.qqDelivery&&!['sent','prepared','sending'].includes(m.qqDelivery.status)?m.qqDelivery.error||'未全部送达':'')};
+    });
+    return {id:s.id,title:s.title,busy:s.busy,error:s.error,created:s.created,total:s.messages.length,messages};
+  };
   async function dispatch(method,args={}) {
     if(method.startsWith('qq.stickers.'))assertAccount(args);
     switch(method) {
-      case 'snapshot':return {...engine.snapshot(),qq:qq.snapshot(),officialQQ:officialQQ.snapshot(),dsh:hostTools.snapshot(),portrait:portraitMeta(),defaultPortraitPrompt:DEFAULT_PORTRAIT_PROMPT,enhancements:enhancements.snapshot()};
+      case 'snapshot':return {...engine.snapshot(),qq:qq.snapshot(),officialQQ:officialQQ.snapshot(),connectors:connectors.snapshot(),speaker:speaker.snapshot(),proactive:proactive.snapshot(),dsh:hostTools.snapshot(),portrait:portraitMeta(),defaultPortraitPrompt:DEFAULT_PORTRAIT_PROMPT,enhancements:enhancements.snapshot()};
+      case 'now':return nowView();
+      case 'speaker.hear':return speaker.hear(args.text,{requestId:args.requestId});
+      case 'speaker.config':return speaker.save(args);
+      case 'proactive.save':return proactive.save(args);
       case 'officialQQ.config':return officialQQ.save(args);
       case 'officialQQ.enabled':return officialQQ.setEnabled(args.enabled);
       case 'officialQQ.pair':return officialQQ.pair();
@@ -136,9 +158,9 @@ export function apply(ctx,config={}) {
     }catch(e){res.end(JSON.stringify({ok:false,error:e.message}));}
   }});
   let extensionWork=Promise.resolve();
-  const interval=setInterval(()=>{engine.maintain().catch(e=>console.error('[feiyu-home]',e.message));if(!enhancements.scanBusy)extensionWork=enhancements.maintain().catch(e=>console.error('[feiyu-extension]',enhancements.safeError(e)));},60000);
+  const interval=setInterval(()=>{engine.maintain().catch(e=>console.error('[feiyu-home]',e.message));proactive.tick().catch(e=>console.error('[feiyu-proactive]',e.message));if(!enhancements.scanBusy)extensionWork=enhancements.maintain().catch(e=>console.error('[feiyu-extension]',enhancements.safeError(e)));},60000);
   interval.unref?.();
-  ctx.effect(()=>async()=>{clearInterval(interval);unregister();stickerRecognizer.close();enhancements.close();await Promise.all([qq.stop(),officialQQ.stop()]);await Promise.all([engine.close(),hostTools.close(),extensionWork]);await qq.running;store.close();});
+  ctx.effect(()=>async()=>{clearInterval(interval);unregister();stickerRecognizer.close();enhancements.close();await Promise.all([qq.stop(),officialQQ.stop(),speaker.stop(),proactive.close()]);await Promise.all([engine.close(),hostTools.close(),extensionWork]);await qq.running;store.close();});
   ctx.inject(['workspaceRegistry'],child=>{child.workspaceRegistry.create(root,'鱼缸').catch(e=>console.error('[feiyu-home] workspace:',e.message));});
   console.log('[feiyu-home] ready:',root);
 }

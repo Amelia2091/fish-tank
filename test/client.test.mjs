@@ -13,6 +13,10 @@ test('实际面板模块加载、扩展导航、设置表单提交与密钥留�
   const panel=render().type;activeStates=[snapshot,'extensions'];hook=0;const tree=panel();
   const walk=node=>node&&typeof node==='object'?[node,...(node.children||[]).flatMap(walk)]:[];
   assert.ok(walk(tree).some(n=>n.type==='button'&&n.children.includes('扩展功能')));
+  const nowData={...snapshot,now:{tasks:[],events:[]},connectors:[{id:'qq',label:'QQ',available:false,detail:'未连接'}],speaker:{enabled:true,simulated:true,label:'模拟音箱',log:[]},proactive:{config:{enabled:false,perDay:3}}};
+  activeStates=[nowData,'now'];hook=0;const nowNode=walk(panel()).find(n=>n.type?.name==='NowPanel');assert.ok(nowNode);
+  activeStates=[{id:'s',messages:[{id:'m',role:'assistant',channel:'qq:private:1',text:'说啦',spoken:[{label:'模拟音箱',text:'听得到吗'}]}]}];hook=0;
+  const nowText=JSON.stringify(nowNode.type(nowNode.props));assert.match(nowText,/肥鱼 · QQ/);assert.match(nowText,/在模拟音箱说：听得到吗/);assert.match(nowText,/暂不可用/);
   const component=walk(tree).find(n=>typeof n.type==='function'&&n.type.name==='EnhancementsPanel');assert.ok(component);
   const states=[];const rerender=()=>{activeStates=states;hook=0;return component.type({...component.props,act:async fn=>fn(),setNotice:()=>{}});};
   let view=rerender();assert.equal(walk(view).filter(n=>n.type==='article').length,EXTENSION_CATALOG.length);

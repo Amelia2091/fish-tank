@@ -1,6 +1,6 @@
 {
   "name": "dsh-feiyu-home",
-  "version": "0.7.5",
+  "version": "0.8.0",
   "license": "GPL-3.0-only",
   "description": "鱼缸 F.I.S.H. T.A.N.K.：固定身份、唯一 HOME、临时会话、衰减记忆与当下内核",
   "type": "module",

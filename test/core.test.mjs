@@ -56,7 +56,7 @@ test('官方参考图只用于主人发图的回合，和新图分开标注且�
   await run({text:'只发文字',sessionId:a.id,channel:'qq:owner'});
   assert.equal(JSON.stringify(requests[1]).includes('official-reference'),false);
   s.saveSettings({portraitPrompt:'参考图是我戴着围巾的虚拟形象。'});
-  const b=await run({text:'网页也能发图',images:[image(9)]});
+  const b=await run({text:'网页也能发图',images:[image(9)],fresh:true});
   assert.deepEqual(b.messages[0].images,[image(9)]);
   assert.deepEqual(requests[2].at(-1).content.filter(x=>x.type==='image').map(x=>x.attachment.id),['official-reference','incoming-9']);
   assert.match(requests[2][0].content[0].text,/参考图是我戴着围巾的虚拟形象/);

@@ -154,24 +154,25 @@ export class QQBridge {
     const mark=patch=>{for(const m of batch.messages)this.receipt(m.id,patch);};const controller=new AbortController();this.controllers.add(controller);
     try {
       mark({status:'processing'});
-      const deadline=this.clock()+180000;
-      while(this.engine.jobs.size>=2){if(this.stopped||gen!==this.generation)throw new Error('QQ 桥已停止');if(this.clock()>deadline)throw new Error('模型繁忙，请稍后重发');await new Promise(r=>setTimeout(r,250));}
       const prepared=await this.media.prepare(batch.messages,controller.signal);
       if(this.stopped||gen!==this.generation)throw new Error('QQ 桥已停止');
-      this.activeTurn={gen,batchId:batch.id,ownerId:this.config.ownerId,selfId:this.config.selfId,sent:0,operations:new Map()};
+      // The NOW session handles one turn at a time, so a QQ batch may wait for another channel to finish.
+      const queue={alive:()=>!this.stopped&&gen===this.generation,timeout:600000};
+      const begin=()=>{this.activeTurn={gen,batchId:batch.id,ownerId:this.config.ownerId,selfId:this.config.selfId,sent:0,operations:new Map()};};
       if(batch.messages.every(m=>m.pokeBack&&!m.pokeText)){
-        const session=this.store.route('qq:private:'+this.config.ownerId);sessionId=session.id;this.activeSessionId=sessionId;this.activeTurn.sessionId=sessionId;this.store.setBusy(sessionId,true);const message=this.store.append(sessionId,'user',prepared.text,'user'),saved=this.store.session(sessionId);Object.assign(saved.messages.find(m=>m.id===message.id),{requestId:'qq:'+batch.id,qq:prepared.qq});this.store.put('sessions',sessionId,saved);this.engine.appendReply(sessionId,'[戳一戳]');this.activeTurn.replyPlan={operationId:batch.id,bubbles:[]};
+        await this.engine.whenIdle(()=>{begin();const session=this.store.route('qq:private:'+this.config.ownerId);sessionId=session.id;this.activeSessionId=sessionId;this.activeTurn.sessionId=sessionId;this.store.setBusy(sessionId,true);const message=this.store.append(sessionId,'user',prepared.text,'user'),saved=this.store.session(sessionId);Object.assign(saved.messages.find(m=>m.id===message.id),{requestId:'qq:'+batch.id,qq:prepared.qq});this.store.put('sessions',sessionId,saved);this.engine.appendReply(sessionId,'[戳一戳]');this.activeTurn.replyPlan={operationId:batch.id,bubbles:[]};},queue);
       }else{
         const channel='qq:private:'+this.config.ownerId;
         const videoInputs=await this.enhancements?.prepareIncomingVideos?.(prepared.qq,channel,controller.signal);
         controller.signal.throwIfAborted();
-        const start=this.engine.start({...prepared,videoInputs,requestId:'qq:'+batch.id,channel});sessionId=start.sessionId;this.activeSessionId=sessionId;this.activeTurn.sessionId=sessionId;
+        await this.engine.whenIdle(()=>{begin();const start=this.engine.start({...prepared,videoInputs,requestId:'qq:'+batch.id,channel});sessionId=start.sessionId;this.activeSessionId=sessionId;this.activeTurn.sessionId=sessionId;},queue);
         mark({sessionId,assetIds:prepared.assetIds});await this.engine.jobs.get(sessionId)?.promise;
       }
       if(this.stopped||gen!==this.generation)throw new Error('QQ 桥已停止，未发送回复');
       const s=this.store.session(sessionId);if(s.error)throw new Error(s.error);
       const userIndex=s.messages.findIndex(v=>v.requestId==='qq:'+batch.id);
       const answer=s.messages.slice(userIndex+1).find(v=>v.role==='assistant');if(userIndex<0||!answer)throw new Error('模型未返回可发送的回复');
+      if(answer.routed){mark({status:'routed'});this.state.lastError='';return;}
       const plan=this.activeTurn.replyPlan||{operationId:batch.id,bubbles:fallbackBubbles(answer.text,{natural:this.config.naturalReplies!==false})};
       if(batch.messages.some(m=>m.pokeBack)){const poke=[{type:'poke',data:{qq:this.config.ownerId,type:'1'}}];plan.bubbles.push(poke);plan.prepared?.push(poke);}
       if(!plan.bubbles.length)throw new Error('没有可发送的气泡');
@@ -218,6 +219,15 @@ export class QQBridge {
         row.status='sent';record();for(const id of usedStickers)this.stickers.markUsed(id);turn.sent++;this.state.lastSent=this.clock();return {...row,receipt:'已取得 QQ 接口回执'};
       }catch(e){row.status=e.qqInterrupted?'interrupted':(!attempting||e.qqRejected)?(row.messageIds.length||row.fileIds.length?'partial':'failed'):'delivery_unknown';row.error=this.safeError(e);record();return {isError:true,...row,receipt:row.status==='failed'?'QQ 接口明确拒绝，未发送':'发送结果未确认；可能部分已发送，不要重试同一内容'};}
     });turn.operations.set(args.operationId,promise);this.sendTail=promise.catch(()=>{});return promise;
+  }
+  // Speak to the owner outside a QQ turn (another channel's turn, or proactively). Reuses pacing, rate limits and receipts.
+  async say(bubbles,sessionId=null,signal){
+    if(this.stopped||!this.state.connected)throw new Error('QQ 桥未连接');
+    if(this.activeTurn)throw new Error('QQ 正在处理另一轮回复');
+    const turn={gen:this.generation,batchId:'say:'+randomUUID(),ownerId:this.config.ownerId,selfId:this.config.selfId,sessionId,sent:0,operations:new Map()};
+    this.activeTurn=turn;
+    try{const r=await this.replies.deliver({operationId:turn.batchId,bubbles},sessionId,signal);if(r.status==='sent'){this.state.lastSent=this.clock();this.state.lastError='';}return r;}
+    finally{if(this.activeTurn===turn)this.activeTurn=null;}
   }
   checkSendRate(){const now=this.clock();this.sendTimes=this.sendTimes.filter(t=>now-t<60000);if(this.sendTimes.length>=(this.config.maxPerMinute??30)){const e=new Error('QQ 发送达到每分钟上限，余下内容未发送');e.qqRejected=true;throw e;}this.sendTimes.push(now);}
   replyPrompt(session){if(!session.channel.startsWith('qq:'))return '本轮入口是桌面聊天。';return (this.config?.systemPrompt?this.config.systemPrompt+'\n当前收藏能力（以本说明为准）：可用 qq_sticker_candidates 分页查找当前 QQ 会话任意一轮收到的图片或动图，并用 qq_sticker_save 收藏。觉得有趣时可主动收藏，无需主人先下命令或再次确认。只接受当前会话、当前账号且原文件仍存在的图片。'+STICKER_RECEIPT_PROMPT:QQ_BRIDGE_PROMPT)+(this.config?.naturalReplies!==false?'\n'+QQ_NATURAL_STYLE:'');}

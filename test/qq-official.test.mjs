@@ -33,12 +33,12 @@ test('只识别官方单聊，拒绝畸形消息、旧消息、机器人及其�
   assert.equal(officialMessage(event(),config).text,'乌龙茶');
   for(const patch of [{op:2},{t:'GROUP_AT_MESSAGE_CREATE'},{d:{...event().d,id:''}},{d:{...event().d,timestamp:'bad'}},{d:{...event().d,timestamp:new Date(Date.now()-301000).toISOString()}},{d:{...event().d,attachments:{}}},{d:{...event().d,author:{user_openid:config.ownerOpenid,bot:true}}},{d:{...event().d,content:{}}}])assert.equal(officialMessage({...event(),...patch},config),null);
 });
-test('官方入口共享 HOME、人设、记忆和任务，保留独立会话及真实回执',async t=>{
+test('官方入口共享 HOME、人设、记忆和任务，进入同一个当下会话并保留真实回执',async t=>{
   let req;const f=fixture(t,{generate:async r=>{req=r;return {blocks:[{type:'text',text:'我记得你喜欢乌龙茶'}]};}});
   f.store.saveSettings({name:'肥鱼',persona:'住在同一个鱼缸'});f.store.remember({key:'茶',detail:'主人喜欢乌龙茶'},{manual:true});f.store.task({title:'备用入口验证',status:'pending'},{manual:true});const desktop=f.store.route();
   f.engine.qqBridge={replyPrompt:()=>{throw Error('不可走 OneBot');},modelSchemas:()=>[{name:'qq_reply'}]};
   assert.equal(f.bridge.receive(event()),true);await f.bridge.running;
-  const s=f.store.list('sessions').find(x=>x.channel.startsWith('qq:official:'));assert.notEqual(s.id,desktop.id);assert.equal(s.scope,'owner');
+  const s=f.store.list('sessions').find(x=>x.channel.startsWith('qq:official:'));assert.equal(s.id,desktop.id);assert.equal(s.scope,'owner');
   const prompt=req.messages[0].content[0].text;assert.match(prompt,/主人喜欢乌龙茶/);assert.match(prompt,/备用入口验证/);assert.match(prompt,/住在同一个鱼缸/);assert.match(prompt,/QQ 官方机器人单聊/);assert.match(prompt,new RegExp(f.store.get('kv','identity').id));
   assert.equal(req.tools.some(t=>t.name==='qq_reply'),false);assert.equal(f.sent[0].body.msg_id,'m1');assert.equal(f.sent[0].body.msg_seq,1);assert.equal(f.sent[0].path,'/v2/users/'+config.ownerOpenid+'/messages');assert.equal(f.bridge.ledger()[0].status,'sent');assert.equal(s.messages.at(-1).qqDelivery.bubbles[0].messageIds[0],'receipt-1');assert.equal(s.busy,false);
 });

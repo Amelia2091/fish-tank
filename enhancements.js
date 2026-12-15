@@ -192,7 +192,9 @@ export class Enhancements {
   }
   assertMemeRequest(session){if(!this.config.memeAutoReply&&!explicitMemeRequest(ownerText(session)))throw new Error('已关闭主动配图，等待主人明确点图');}
   account(){const c=this.bridge.config;if(!c)throw new Error('请先配置 QQ');return qqAccount(c);}
-  sameAccount(s){const c=this.bridge.config;return c&&s.scope==='owner'&&s.channel==='qq:private:'+c.ownerId;}
+  // The NOW session mixes channels, so QQ media access is decided per attachment owner, not per session.
+  canReadMedia(s){return !!this.bridge.config&&s.scope==='owner';}
+  currentChannel(channel){return channel==='qq:private:'+this.bridge.config?.ownerId||!!this.officialQQ?.account()&&channel===this.officialQQ.account();}
   ownedMessage(m){return m.qq?.assets?.some(a=>this.bridge.media.owns(a))||m.qq?.originals?.length&&m.qq?.account===this.account();}
   async execute(name,args,session,signal){
     if(!this.schemas(session).some(t=>t.name===name))throw new Error('此扩展已关闭或无权访问');
@@ -224,8 +226,13 @@ export class Enhancements {
     const q=String(query).toLowerCase().slice(0,200),rows=[];
     for(const s of this.store.list('sessions')){
       if(s.scope!==session.scope||sessionId&&s.id!==sessionId)continue;
-      const qq=s.channel.startsWith('qq:');if(qq&&!this.sameAccount(s)||c.archiveChannels==='qq'&&!qq||c.archiveChannels==='desktop'&&qq)continue;
-      let account=this.legacyAccount;const visible=s.messages.map(m=>{if(m.qq?.account)account=m.qq.account;return !qq||account===this.account();});
+      let account=this.legacyAccount;const visible=s.messages.map(m=>{
+        const channel=m.channel||s.channel,qq=channel.startsWith('qq:');
+        if(c.archiveChannels==='qq'&&!qq||c.archiveChannels==='desktop'&&qq)return false;
+        if(!qq)return true;if(!this.currentChannel(channel))return false;
+        if(channel.startsWith('qq:official:'))return true;
+        if(m.qq?.account)account=m.qq.account;return account===this.account();
+      });
       const row=(m,i)=>({sessionId:s.id,messageId:m.id,time:m.time,role:m.role,text:m.text.slice(0,c.archiveTextChars),truncated:m.text.length>c.archiveTextChars,assets:(m.qq?.assets||[]).filter(a=>this.bridge.media.owns(a)).map(a=>({id:a.id,type:a.type,name:a.name}))});
       for(let i=0;i<s.messages.length;i++){const m=s.messages[i];if(!visible[i]||m.time<start||m.time>end||q&&!m.text.toLowerCase().includes(q)||c.archiveRole!=='all'&&m.role!==c.archiveRole)continue;
         const context=[];for(let j=Math.max(0,i-c.archiveContext);j<=Math.min(s.messages.length-1,i+c.archiveContext);j++)if(j!==i&&visible[j])context.push(row(s.messages[j],j));rows.push({...row(m,i),context});
@@ -235,10 +242,10 @@ export class Enhancements {
   }
   mediaMessage(args,session,type){
     const s=args.sessionId?this.store.session(args.sessionId,session.scope):session;
-    if(!this.sameAccount(s))throw new Error('只能读取当前主人 QQ 账号的会话');
+    if(!this.canReadMedia(s))throw new Error('只能读取当前主人 QQ 账号的会话');
     const messages=s.messages.filter(m=>m.role==='user'&&m.qq&&(!args.messageId||m.id===args.messageId||m.qq.originals.some(o=>String(o.messageId)===String(args.messageId))));
     const m=messages.reverse().find(m=>(m.qq.assets||[]).some(a=>(!type||a.type===type)&&(!args.assetId||a.id===args.assetId)&&this.bridge.media.owns(a)));
-    if(!m)throw new Error('没有找到此账号仍保留的媒体消息');return {s,m};
+    if(!m)throw new Error('没有找到当前主人 QQ 账号仍保留的媒体消息');return {s,m};
   }
   // Before the first model request: storyboard every received video and supported B站 link in this batch.
   // `provider` names the video source that owns the batch's attachments (OneBot 'qq' or 'qq-official').
@@ -293,7 +300,7 @@ export class Enhancements {
   }
   qqVideoProvider(){
     const media=()=>this.bridge.media;
-    return this.attachmentVideoProvider({label:'QQ 视频',accepts:s=>this.sameAccount(s),owns:a=>media().owns(a),get:id=>media().get(id),assertOwned:a=>media().assertOwned(a),authority:()=>this.account()});
+    return this.attachmentVideoProvider({label:'QQ 视频',accepts:s=>this.canReadMedia(s),owns:a=>media().owns(a),get:id=>media().get(id),assertOwned:a=>media().assertOwned(a),authority:()=>this.account()});
   }
   // Official QQ bot videos belong to one official channel (AppID, environment, owner OpenID).
   officialVideoProvider(){

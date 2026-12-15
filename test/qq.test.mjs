@@ -25,11 +25,11 @@ test('只接受当前机器人和主人的好友私聊，拒绝群聊、冒名�
   assert.equal(acceptMessage(event(),config).text,'你好');
   for(const change of [{self_id:12345},{user_id:12345},{sender:{user_id:12345}},{user_id:8000000001},{message_type:'group'},{sub_type:'group'},{post_type:'message_sent'},{time:Date.now()/1000-301},{message_id:null},{message:[]}])assert.equal(acceptMessage({...event(),...change},config),null);
 });
-test('QQ 使用独立临时会话，但共享主人记忆和身份；文本回复取得回执',async t=>{
+test('QQ 进入与桌面共用的当下会话，共享主人记忆和身份；文本回复取得回执',async t=>{
   let prompt;const f=fixture(t,{generate:async req=>{prompt=req.messages[0].content[0].text;return {blocks:[{type:'text',text:'测试 [CQ:at,qq=all]'}]};}});
   const desktop=f.store.route();f.store.remember({key:'茶',detail:'主人喜欢乌龙茶'},{manual:true});
   assert.equal(f.bridge.receive(event(1,'乌龙茶')),true);await f.bridge.running;
-  const qq=f.store.list('sessions').find(s=>s.channel==='qq:private:800000001');assert.ok(qq);assert.notEqual(qq.id,desktop.id);assert.equal(qq.scope,'owner');
+  const qq=f.store.list('sessions').find(s=>s.channel==='qq:private:800000001');assert.ok(qq);assert.equal(qq.id,desktop.id);assert.deepEqual(qq.messages.map(m=>m.channel),['qq:private:800000001','qq:private:800000001']);assert.equal(qq.scope,'owner');
   assert.match(prompt,/主人喜欢乌龙茶/);assert.match(prompt,/本轮入口是主人 QQ 私聊/);assert.match(prompt,new RegExp(f.store.get('kv','identity').id));
   const send=f.calls.find(c=>c.action==='send_private_msg');assert.equal(send.params.user_id,800000001);assert.deepEqual(send.params.message,[{type:'text',data:{text:'测试 [CQ:at,qq=all]'}}]);assert.equal(f.bridge.ledger()[0].status,'sent');
 });
@@ -38,7 +38,7 @@ test('重复事件和重连后重放不重复生成或发送；快速多条消�
   assert.equal(f.calls.filter(c=>c.action==='send_private_msg').length,2);assert.equal(f.store.list('sessions').length,1);assert.deepEqual(f.store.list('sessions')[0].messages.filter(m=>m.role==='user').map(m=>m.text),['第一条','第二条']);
   const other=new QQBridge(f.store,f.engine);other.config=config;other.stopped=false;other.state.connected=true;assert.equal(other.receive(event(1)),false);await other.stop();
 });
-test('空闲过期后 QQ 新会话仍属于 QQ，不误入桌面',async t=>{
+test('空闲过期后 QQ 消息开始新的当下会话',async t=>{
   const f=fixture(t);f.bridge.receive(event(1));await f.bridge.running;const first=f.store.list('sessions')[0];first.lastActivity-=31*60000;f.store.put('sessions',first.id,first);
   f.bridge.receive(event(2));await f.bridge.running;assert.equal(f.store.list('sessions').length,2);assert.ok(f.store.list('sessions').every(s=>s.channel==='qq:private:800000001'));
 });

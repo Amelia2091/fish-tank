@@ -46,7 +46,7 @@ export function validateSettings(value) {
 
 export class HomeStore {
   constructor(root, clock=Date.now) {
-    this.root=root; this.clock=clock;
+    this.root=root; this.clock=clock; this.busyIds=new Set();
     mkdirSync(join(root,'.feiyu'),{recursive:true});
     this.path=join(root,'.feiyu','home.sqlite');
     this.db=new DatabaseSync(this.path);
@@ -71,20 +71,37 @@ export class HomeStore {
     const s=this.get('sessions',sessionId);if(!s||s.scope!==scope) throw new Error('会话不存在或无权访问');return s;
   }
   route(channel='desktop',scope='owner',{fresh=false,resumeId}={}) {
+    // One scope has one NOW session. Connectors only say where the current input came from:
+    // `session.channel` is the channel of the latest input, and every message keeps its own `channel`.
     if (resumeId) {
-      const s=this.session(resumeId,scope);if(s.busy)throw new Error('当前回复尚未结束，请先停止或等待');s.status='active';s.lastActivity=this.clock();s.channel=channel;
+      const s=this.session(resumeId,scope);if(s.busy)throw new Error('当前回复尚未结束，请先停止或等待');
+      this.archiveOthers(s.id,scope);s.status='active';s.lastActivity=this.clock();s.channel=channel;
       this.put('sessions',s.id,s);this.event('session.resumed','主人明确打开了旧会话',scope,s.id);return s;
     }
-    const alive=this.list('sessions').filter(s=>s.channel===channel&&s.scope===scope&&s.status==='active'&&(s.busy||this.clock()-s.lastActivity<this.settings().idleMinutes*60000)).sort((a,b)=>b.lastActivity-a.lastActivity)[0];
-    if(alive&&!fresh)return alive;
+    const alive=this.current(scope);
     if (fresh && alive?.busy) throw new Error('当前回复尚未结束，请先停止或等待');
-    if (fresh && alive) this.archive(alive.id,scope);
+    this.archiveOthers(fresh?null:alive?.id,scope);
+    if(alive&&!fresh){
+      // A running turn keeps its own input channel.
+      if(!alive.busy&&alive.channel!==channel){alive.channel=channel;this.put('sessions',alive.id,alive);}
+      return alive;
+    }
     const s={id:id(),channel,scope,status:'active',created:this.clock(),lastActivity:this.clock(),title:'新会话',messages:[],busy:false,protected:false,extractCursor:0};
     this.put('sessions',s.id,s);return s;
   }
+  current(scope='owner') {
+    const idle=this.settings().idleMinutes*60000;
+    return this.list('sessions').filter(s=>s.scope===scope&&s.status==='active'&&(s.busy||this.clock()-s.lastActivity<idle)).sort((a,b)=>Number(b.busy)-Number(a.busy)||b.lastActivity-a.lastActivity)[0];
+  }
+  // Versions before 0.8 kept one active session per channel; ending the rest keeps NOW single.
+  archiveOthers(keepId,scope='owner') {
+    const others=this.list('sessions').filter(s=>s.scope===scope&&s.status==='active'&&s.id!==keepId);
+    if(others.some(s=>s.busy))throw new Error('当前回复尚未结束，请先停止或等待');
+    for(const s of others)this.archive(s.id,scope);
+  }
   append(sessionId,role,content,source='user',scope='owner') {
     const s=this.session(sessionId,scope);if(s.status!=='active')throw new Error('会话已归档，请明确恢复后继续');
-    const m={id:id(),role,text:text(content,60000),source,time:this.clock()};
+    const m={id:id(),role,text:text(content,60000),source,time:this.clock(),channel:s.channel};
     s.messages.push(m);s.lastActivity=this.clock();
     if(role==='user'&&s.title==='新会话')s.title=m.text.slice(0,32);
     this.put('sessions',s.id,s);return m;
@@ -103,7 +120,7 @@ export class HomeStore {
     });
     return {deleted:true};
   }
-  setBusy(sessionId,busy,error) { const s=this.session(sessionId);s.busy=busy;s.error=error||'';this.put('sessions',s.id,s); }
+  setBusy(sessionId,busy,error) { const s=this.session(sessionId);s.busy=busy;if(busy)this.busyIds.add(sessionId);else this.busyIds.delete(sessionId);s.error=error||'';this.put('sessions',s.id,s); }
   visible(rows,scope) { return rows.filter(x=>x.scope===scope||x.scope==='shared'); }
   now(scope='owner') {
     const since=this.clock()-this.settings().nowHours*3600000;
@@ -152,8 +169,9 @@ export class HomeStore {
     const status=input.status||old?.status||'pending';if(!STATES.includes(status))throw new Error('未知任务状态');
     const title=text(input.title||old?.title,300);if(!title)throw new Error('任务标题不能为空');
     if(!manual&&status==='completed'&&(!quotedBy(message,input.quote)||!/(完成|做完|好了|成功|结束|已解决)/.test(input.quote)||/(没|未|不|别|不要|尚未|是否|如果|假如|了吗|了没|[?？])/.test(message.text)))throw new Error('完成任务需要用户明确确认或真实执行回执');
-    const t={id:old?.id||id(),scope,title,status,note:text(input.note??old?.note,1200),created:old?.created||this.clock(),updated:this.clock(),evidence:status==='completed'?(manual?'主人在任务面板确认':message.id):old?.evidence||'',dueAt:input.dueAt??old?.dueAt??null};
+    const t={id:old?.id||id(),scope,title,status,note:text(input.note??old?.note,1200),created:old?.created||this.clock(),updated:this.clock(),evidence:status==='completed'?(manual?'主人在任务面板确认':message.id):old?.evidence||'',dueAt:input.dueAt??old?.dueAt??null,remindChannel:text(input.remindChannel??old?.remindChannel,40)};
     if(t.dueAt!==null&&(!Number.isFinite(t.dueAt)||t.dueAt<=0))throw new Error('任务时间无效');
+    if(old?.remindedAt&&t.dueAt===old.dueAt)t.remindedAt=old.remindedAt;
     this.put('tasks',t.id,t);this.event('task.updated',`任务${status==='completed'?'已确认完成':'状态已更新'}：${t.title}`,scope,t.id);return t;
   }
   maintain({forceCompact=false}={}) {
@@ -185,8 +203,8 @@ export class HomeStore {
   deleteMemory(memoryId,scope='owner') {const m=this.get('memories',memoryId);if(!m||m.scope!==scope)throw new Error('记忆不存在');this.remove('memories',memoryId);this.db.exec('VACUUM');}
   snapshot(scope='owner') {
     const memories=this.visible(this.list('memories'),scope);
-    return {identity:this.get('kv','identity'),settings:this.settings(),home:this.root,now:this.now(scope),
-      sessions:this.visible(this.list('sessions'),scope).sort((a,b)=>b.lastActivity-a.lastActivity).map(({messages,...s})=>({...s,messageCount:messages.length})),
+    return {identity:this.get('kv','identity'),settings:this.settings(),home:this.root,now:this.now(scope),currentId:this.current(scope)?.id||null,
+      sessions:this.visible(this.list('sessions'),scope).sort((a,b)=>b.lastActivity-a.lastActivity).map(({messages,...s})=>({...s,messageCount:messages.length,channels:[...new Set(messages.map(m=>m.channel||s.channel))]})),
       memories:memories.sort((a,b)=>b.confirmed-a.confirmed),tasks:this.visible(this.list('tasks'),scope).sort((a,b)=>b.updated-a.updated),maintenance:this.get('kv','maintenance'),
       storageBytes:statSync(this.path).size,protectedArchives:this.list('sessions').filter(s=>s.protected).length,
       overMemoryLimit:memories.length>this.settings().memoryMaxCount};
